@@ -19,9 +19,13 @@ paths:
     get:
       operationId: getClinicWorkingHours
       summary: Рабочие часы поликлиники
+      description: >
+        Возвращает недельный график. Если поликлиника есть, но строк часов нет
+        (например, она добавлена вне демонстрационного набора и миграции),
+        возвращается 200 и пустой массив days — все дни считаются закрытыми.
       responses:
         '200':
-          description: Недельный график рабочих часов поликлиники
+          description: Недельный график; пустой days означает, что часы не заданы и все дни закрыты
           content:
             application/json:
               schema:
@@ -69,6 +73,11 @@ paths:
     put:
       operationId: setClinicWorkingHours
       summary: Задать рабочие часы поликлиники
+      description: >
+        Полностью заменяет недельный график: дни, не указанные в days, становятся
+        выходными. Допустим только один дневной интервал opens_at < closes_at с шагом
+        30 минут в пределах 00:00–23:30; ночные смены через полночь, разрывы и
+        круглосуточный режим (включая слот 23:30–00:00) не выражаются.
       requestBody:
         required: true
         content:
@@ -132,7 +141,7 @@ paths:
               example:
                 detail: "Поликлиника не найдена."
         '422':
-          description: Неверное время, граница не :00/:30, opens_at >= closes_at или день недели указан дважды
+          description: Неверное время или шаг не :00/:30, opens_at >= closes_at, день вне 1–7, день указан дважды или список дней пуст
           content:
             application/json:
               schema:
@@ -140,8 +149,8 @@ paths:
               example:
                 detail:
                   - type: value_error
-                    loc: ["body", "days"]
-                    msg: "Value error, День недели указан дважды."
+                    loc: ["body", "days", 0, "opens_at"]
+                    msg: "Value error, Укажите время в формате ЧЧ:ММ с шагом 30 минут."
 
   /api/clinics/{clinic_id}/departments:
     parameters:
@@ -306,16 +315,24 @@ paths:
               example:
                 detail: "Кабинет с таким номером уже есть в поликлинике."
         '422':
-          description: Пустой номер, пустой список специализаций или повтор специализации
+          description: Номер пустой или длиннее 20 символов, список специализаций пуст, специализация пустая/длиннее 120 символов или повторяется после trim без учёта регистра
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidationError'
-              example:
-                detail:
-                  - type: value_error
-                    loc: ["body", "specialties"]
-                    msg: "Value error, Укажите хотя бы одну специализацию кабинета."
+              examples:
+                empty:
+                  value:
+                    detail:
+                      - type: value_error
+                        loc: ["body", "specialties"]
+                        msg: "Value error, Укажите хотя бы одну специализацию кабинета."
+                duplicate:
+                  value:
+                    detail:
+                      - type: value_error
+                        loc: ["body", "specialties"]
+                        msg: "Value error, Специализация кабинета указана дважды."
 
   /api/departments/{department_id}:
     parameters:
@@ -446,6 +463,14 @@ paths:
     post:
       operationId: assignDoctorToRoom
       summary: Назначить врача на слот расписания в кабинет
+      description: >
+        Порядок проверок: существование кабинета, врача и слота (404); одна
+        поликлиника у врача и кабинета, принадлежность слота врачу и совместимость
+        специализации (409); повторное назначение того же слота в тот же кабинет
+        (409 «Слот врача уже назначен в этот кабинет.»); затем П1 → П2 → П3 → П4
+        (409). Проверка дубля выполняется раньше П1–П4, поэтому повтор уже
+        размещённого слота в тот же кабинет после сужения рабочих часов даёт 409 о
+        дубле, а не отказ по П4. Все проверки и запись выполняются в одной транзакции.
       requestBody:
         required: true
         content:
@@ -523,7 +548,7 @@ paths:
                   value:
                     detail: "Выбранный слот принадлежит другому врачу."
                 duplicate:
-                  summary: Слот уже назначен в этот же кабинет
+                  summary: Слот уже назначен в этот же кабинет (проверяется раньше П1–П4, в том числе после сужения часов)
                   value:
                     detail: "Слот врача уже назначен в этот кабинет."
         '422':
@@ -557,9 +582,9 @@ components:
           description: Тип ошибки валидации FastAPI.
         loc:
           type: array
-          description: Путь к полю с ошибкой.
+          description: Путь к полю с ошибкой; строки — имена полей, целые числа — индексы элементов массивов.
           items:
-            type: string
+            type: [string, integer]
         msg:
           type: string
           description: Текст ошибки валидации.
@@ -585,11 +610,11 @@ components:
         opens_at:
           type: string
           pattern: '^([01][0-9]|2[0-3]):(00|30)$'
-          description: Время открытия по МСК, шаг 30 минут.
+          description: Время открытия по МСК, шаг 30 минут, от 00:00 до 23:30 в пределах одного дня.
         closes_at:
           type: string
           pattern: '^([01][0-9]|2[0-3]):(00|30)$'
-          description: Время закрытия по МСК, строго позже opens_at в пределах дня.
+          description: Время закрытия по МСК, строго позже opens_at в пределах того же дня (до 23:30; ночной и круглосуточный режим не выражаются).
     WorkingHours:
       type: object
       required: [clinic_id, days]
@@ -601,7 +626,7 @@ components:
         days:
           type: array
           maxItems: 7
-          description: Открытые дни недели; отсутствующий день недели означает выходной.
+          description: Открытые дни недели; отсутствующий день недели означает выходной. Пустой массив допустим для поликлиники, которой часы ещё не заданы (все дни закрыты).
           items:
             $ref: '#/components/schemas/WorkingDay'
     WorkingHoursUpdate:
@@ -613,7 +638,7 @@ components:
           type: array
           minItems: 1
           maxItems: 7
-          description: Полная замена недельного графика; дни, не указанные в массиве, становятся выходными.
+          description: Полная замена недельного графика; дни, не указанные в массиве, становятся выходными, нужен хотя бы один открытый день. Ночные смены через полночь, разрывы и круглосуточный режим (включая слот 23:30–00:00) не выражаются.
           items:
             $ref: '#/components/schemas/WorkingDay'
     DepartmentCreate:
@@ -662,7 +687,11 @@ components:
             type: string
             minLength: 1
             maxLength: 120
-          description: Непустой список допустимых специализаций кабинета.
+          description: >
+            Непустой список допустимых специализаций кабинета; пробелы по краям
+            удаляются. API дополнительно отклоняет с 422 повторы после trim и
+            casefold (например, «Терапевт» и «терапевт»), даже если uniqueItems
+            считает такие строки разными.
     Room:
       type: object
       required: [id, department_id, number, specialties, created_at]
